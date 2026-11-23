@@ -5,7 +5,7 @@ Mabyduck raters, and take Diffusion-DPO steps on the answers that have come back
 
     torchrun --nproc_per_node 8 train.py
 """
-import itertools, os, random
+import itertools, os, random, time
 import torch, torch.distributed as dist, torch.nn.functional as F
 from diffusers import Flux2KleinPipeline
 from peft import LoraConfig
@@ -16,6 +16,7 @@ STEPS = 200    # training steps; each uses 32 pairs
 BATCH = 32     # rated pairs per step
 REUSE = 4      # each answer is trained on about 4 times
 BETA = 1000    # DPO strength: higher keeps the model closer to the base model
+HOURS = 3      # stop after this long, even if the raters run out before STEPS
 
 dist.init_process_group('nccl')
 rank, world = dist.get_rank(), dist.get_world_size()
@@ -98,16 +99,16 @@ if rank == 0:  # rank 0 talks to Mabyduck
                      'look equally full, or you cannot tell which is fuller, choose the tie.',
         config={'mode': 'side-by-side', 'scaleToFit': True, 'allowTie': True},
         sessions=24, concurrent_raters=2)  # 10-minute sessions, 2 raters at a time
-    answers = []
+    answers, deadline = [], time.time() + HOURS * 3600
 
-step, n = 0, 0
-while step < STEPS:
+step, n, stop = 0, 0, False
+while not stop:
     names = [f'{n}-{rank}-{k}' for k in range(4)]
     generate(names)
     n += 1
     groups = [None] * world
     dist.all_gather_object(groups, names)
-    batches = [None]
+    plan = [None]
     if rank == 0:
         for a, b in (pair for group in groups for pair in itertools.combinations(group, 2)):
             experiment.push(mabyduck.Slate(*random.sample([f'run/{a}.png', f'run/{b}.png'], 2)))
@@ -116,9 +117,11 @@ while step < STEPS:
             answers.append((a, b, (score_a > score_b) + (score_a == score_b) / 2))
         # Step once per BATCH / REUSE new answers, on pairs drawn from the most recent ones.
         steps = min(STEPS, len(answers) * REUSE // BATCH if len(answers) >= BATCH else 0) - step
-        batches = [[random.sample(answers[-BATCH * REUSE:], BATCH) for _ in range(steps)]]
-    dist.broadcast_object_list(batches)
-    for batch in batches[0]:
+        stop = step + steps >= STEPS or time.time() > deadline
+        plan = [([random.sample(answers[-BATCH * REUSE:], BATCH) for _ in range(steps)], stop)]
+    dist.broadcast_object_list(plan)  # every GPU takes the same steps
+    batches, stop = plan[0]
+    for batch in batches:
         dpo_loss(batch[rank::world]).backward()
         for p in params:
             dist.all_reduce(p.grad)
@@ -132,5 +135,6 @@ while step < STEPS:
             print(f'step {step}: {len(answers)} answers', flush=True)
 
 if rank == 0:
-    experiment.abort()
+    model.save_lora_adapter('run/final')
+    experiment.abort()  # Mabyduck refunds the sessions no rater has started
 dist.destroy_process_group()
