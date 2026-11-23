@@ -1,0 +1,6 @@
+torch
+diffusers
+transformers
+peft
+accelerate
+requests
