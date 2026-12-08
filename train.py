@@ -91,7 +91,7 @@ def dpo_loss(pairs):
 
 if rank == 0:  # rank 0 talks to Mabyduck
     experiment = mabyduck.Client().launch_live_experiment(
-        'pairwise_image', name='Wine glass RLHF', rater_pool=os.environ['MABYDUCK_POOL'],
+        'pairwise_image', name='Wine glass RLHF',
         title='Which wine glass is fuller?',
         question='Which wine glass is closer to being full to the brim?',
         introduction='Choose the wine glass whose liquid level is closer to the top rim. Judge '

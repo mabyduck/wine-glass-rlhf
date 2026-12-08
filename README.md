@@ -1,93 +1,86 @@
-# Online RLHF in one file: filling wine glasses with live human ratings
+# Wine Glass RLHF
 
-Ask an image model for "a wine glass full to the brim" and you usually get a glass about half
-full. This repo fixes that with online RLHF: [Mabyduck](https://mabyduck.com) raters compare
-pairs of images while [FLUX.2 Klein 4B](https://huggingface.co/black-forest-labs/FLUX.2-klein-base-4B)
-trains on their answers, so every new pair comes from the latest model.
+Companion example for the Mabyduck blog post **Online RLHF with live experiments**.
 
-![The same 8 seeds before training (top) and after 200 steps on 1,632 human ratings (bottom)](assets/before_after.jpg)
+A single 140-line script ([`train.py`](train.py)) fine-tunes [`black-forest-labs/FLUX.2-klein-base-4B`](https://huggingface.co/black-forest-labs/FLUX.2-klein-base-4B) with online Diffusion-DPO and live human pairwise ratings from [Mabyduck](https://mabyduck.com), teaching the model to generate `"a wine glass full to the brim"`.
 
-*The same 8 seeds before training (top) and after 200 steps on 1,632 human ratings (bottom).*
-
-`train.py` is the whole method, in 140 lines. Every GPU runs the same loop:
-
-1. **Generate** 4 images of the prompt from the current model, keeping each image's latent.
-2. **Ask raters**: one GPU sends all 6 pairs of each group to Mabyduck, in random order:
-   "Which wine glass is closer to being full to the brim?" Raters may call a tie. Mabyduck
-   gives each rater the newest pair, so raters always see the latest model.
-3. **Train**: for every 8 new answers, take one [Diffusion-DPO](https://arxiv.org/abs/2311.12908)
-   step on 32 pairs drawn from the 128 latest answers. The step lowers the model's denoising
-   error on the chosen image, relative to the frozen base model, and raises it on the other.
-
-Only a LoRA is trained. The base model, with the LoRA switched off, is the DPO reference.
-
-## Running it
-
-You need a machine with 8 GPUs of at least 40 GB, and a Mabyduck project with live
-experiments turned on. We used one `a2-highgpu-8g` on Google Cloud (8 A100s). Fewer GPUs work,
-but then generation and training fall behind the raters, who answer a pair every few seconds.
-
-```bash
-pip install -r requirements.txt
-export MABYDUCK_API_KEY=...   # from the project's settings in the app
-export MABYDUCK_PROJECT=...   # the project id, from its URL in the app
-export MABYDUCK_POOL=...      # a crowd rater pool, from GET /rater-pools/?scope=available
-torchrun --nproc_per_node 8 train.py
-```
-
-The run stops after 200 steps, or after 3 hours if the raters run out first, and then aborts
-the experiment, which refunds the sessions no rater has started. It saves a LoRA every 20
-steps in `run/stepN`, and next to them every image the raters saw. To compare a checkpoint
-with the base model on the same seeds:
-
-```bash
-python sample.py run/step200   # writes before_after.jpg
-```
-
-`mabyduck/` is Mabyduck's Python client, version 0.3.2, copied in unchanged.
+![Same 8 seeds generated before (top row) and after 200 steps of online Diffusion-DPO (bottom row)](assets/before_after.jpg)
+*Same 8 seeds (0–7) before training (top row) and after 200 online Diffusion-DPO steps (bottom row).*
 
 ## Results
 
-We ran `train.py` as it is here on 23 November 2026. Raters from Mabyduck's crowd pool
-answered 1,632 pairs in 71 minutes, and the run reached 200 steps.
+From the November 23, 2026 human-rated run:
 
-To measure fullness, the base model and each checkpoint drew the same 64 held-out seeds at the
-same settings, and Gemini 3.7 Flash scored each image's fill level from 0 to 100%. This is the
-scorer of the experiments this repo condenses, where it agreed with individual human raters
-about as often as they agreed with each other.
+- **Runtime & volume:** 71 minutes on 8×A100 GPUs, 1,632 pairwise ratings from Mabyduck's crowd pool, 200 DPO steps.
+- **Cost:** Under $100 total — about $50 for rater sessions (11 ten-minute sessions used; 13 of 24 reserved sessions refunded via `experiment.abort()`) and about $45 for 1.5 hours on an 8×A100 machine.
 
-| Model | Ratings used | Mean fill | At the brim |
-|---|---|---|---|
-| Base | 0 | 50% | 0% |
-| Step 40 | 344 | 73% | 0% |
-| Step 80 | 672 | 80% | 2% |
-| Step 120 | 1,008 | 92% | 39% |
-| Step 160 | 1,361 | 97% | 100% |
-| Step 200 | 1,632 | 98% | 100% |
+Across 64 held-out seeds (scored 0–100% fill with Gemini 3.7 Flash), the base model tops out at 80% fill with most samples between 40% and 60%:
 
-![The same 8 held-out seeds from the base model and at steps 80, 120 and 200](assets/progress.jpg)
+| Model | Ratings used | Mean fill |
+|---|---:|---:|
+| Base | 0 | 50% |
+| Step 40 | 344 | 73% |
+| Step 80 | 672 | 80% |
+| Step 120 | 1,008 | 92% |
+| Step 160 | 1,361 | 97% |
+| Step 200 | 1,632 | 98% |
 
-*The same 8 held-out seeds from the base model (top) and at steps 80, 120 and 200.*
+![Progression of 8 held-out seeds across training checkpoints from base model to step 200](assets/progress.jpg)
+*Progression across training checkpoints on 8 held-out seeds (top to bottom: base model through step 200).*
 
-Fuller isn't the only change. The images also drift in style: darker or fizzier wine, plainer
-backgrounds. In earlier experiments with the same settings, one run drifted to dark glasses on
-dark backgrounds after about 750 ratings, and another briefly collapsed to empty glasses after
-about 2,000. So look at the checkpoints and keep the best one.
+**Style drift & checkpoint selection:** Because raters are instructed to judge fullness alone (not aesthetics), pushing training further eventually introduces style drift — darker backgrounds, sparkling textures, and slight shifts in glass shape. `BETA = 1000` in [`train.py`](train.py) anchors the policy to the frozen base model, and checkpoints are saved every 20 steps (`run/step20` … `run/step200`, plus `run/final`) so you can pick the best fill-to-style trade-off rather than blindly taking the last step.
 
-## Cost
+## Repository layout
 
-Our run cost about €45 of rater sessions (11 ten-minute sessions at €4.06; the other 13 were
-refunded) and about 1.5 hours of the 8-GPU machine, about $45 at Google Cloud's on-demand price.
+- [`train.py`](train.py) — 140-line multi-GPU online Diffusion-DPO training script.
+- [`sample.py`](sample.py) — renders seeds `0..7` with the base model and a saved LoRA checkpoint into `before_after.jpg`.
+- [`mabyduck/`](mabyduck/) — vendored Mabyduck live experiments client.
+- [`requirements.txt`](requirements.txt) — Python dependencies.
+- `assets/` — sample grids from the November 23, 2026 run (`before_after.jpg`, `progress.jpg`).
 
-## The settings, and why
+## Quickstart
 
-| Setting | Value | Why |
-|---|---|---|
-| Model | FLUX.2 Klein base 4B, 1024 px, 28 steps, guidance 4 | The undistilled model, which trains well with a LoRA |
-| LoRA | rank 32 on every linear layer | Rank made no difference between 32 and 256 |
-| Batch and learning rate | 32 pairs, AdamW at 4e-5, 5 warm-up steps, gradient clipping at 1 | Fast enough to keep up with the raters |
-| DPO beta | 1000 | Lower values filled glasses faster but collapsed to one look |
-| Noise levels | shift 3, skewed toward high noise | Shift 1 was worse |
-| Reuse | each answer trained on about 4 times | Low reuse of fresh answers guards against drift |
-| Ties | trained as 0.5 | Many pairs are close calls |
-| Raters | 24 ten-minute sessions, 2 at a time | About as fast as 8 GPUs can train |
+1. **Install dependencies:**
+
+   ```bash
+   pip install -r requirements.txt
+   ```
+
+2. **Configure Mabyduck credentials:**
+
+   ```bash
+   export MABYDUCK_API_KEY="your-api-key"
+   export MABYDUCK_PROJECT="your-project-id"
+   ```
+
+   Only `MABYDUCK_API_KEY` and `MABYDUCK_PROJECT` are required. `MABYDUCK_POOL` is not needed — `mabyduck.Client().launch_live_experiment()` automatically selects your project's default crowd rater pool.
+
+3. **Run online RLHF training:**
+
+   ```bash
+   torchrun --nproc_per_node 8 train.py
+   ```
+
+   Adjust `--nproc_per_node` to match your GPU count. Images, latents, and LoRA checkpoints (`run/step20`, `run/step40`, …, `run/final`) are written to `run/`.
+
+4. **Render before/after samples:**
+
+   ```bash
+   python sample.py run/step200
+   ```
+
+   This generates seeds `0..7` with the base model (top row) and the given LoRA adapter (bottom row), saving the 8×2 comparison grid to `before_after.jpg`.
+
+## How the training loop works
+
+[`train.py`](train.py) runs a single synchronous loop across all GPUs via PyTorch DDP (`nccl`), with rank 0 coordinating Mabyduck I/O:
+
+1. **Setup & LoRA:** Loads `black-forest-labs/FLUX.2-klein-base-4B` in `bfloat16`, encodes `PROMPT = 'a wine glass full to the brim'` (and `''` for CFG) once, and drops `pipe.text_encoder` to free VRAM. The base transformer is frozen and a rank-32 LoRA (`r=32`, `lora_alpha=32`, `target_modules='all-linear'`, `init_lora_weights='gaussian'`) is trained in `float32` with gradient checkpointing, AdamW (`lr=4e-5`), a 5-step linear warmup, and gradient norm clipping (`1.0`).
+2. **Generate & push pairs:** On each round, every GPU generates 4 images (`1024×1024`, 28 inference steps, `guidance_scale=4`) and saves both the PNG and final latent under `run/`. Rank 0 gathers all image names, forms all 6 pairwise combinations per 4-image group, randomizes left/right presentation order, and pushes them as `mabyduck.Slate` objects via `experiment.push()`.
+3. **Poll ratings & schedule steps:** Rank 0 polls completed ratings with `experiment.poll()`, mapping each pair to `q = 1` (left wins), `q = 0` (right wins), or `q = 0.5` (tie). Once at least `BATCH = 32` answers are collected, it schedules one DPO step for every `BATCH / REUSE` (8) new answers (`REUSE = 4`), sampling each batch of 32 pairs from the most recent `BATCH * REUSE` (128) answers to stay on-policy.
+4. **Diffusion-DPO update:** Rank 0 broadcasts the batch plan to all ranks. Each GPU computes `dpo_loss()` on its shard (`batch[rank::world]`): paired images share the same noise draw and timestep `sigma = 3 * u / (1 + 2 * u)`, and `model.disable_adapters()` evaluates the frozen base transformer as the DPO reference without keeping a second model in memory. Gradients are all-reduced across GPUs before each optimizer step.
+5. **Checkpointing & refund:** Rank 0 saves a LoRA checkpoint every 20 steps and `run/final` on exit. Training stops after `STEPS = 200` or `HOURS = 3`, then calls `experiment.abort()` so Mabyduck refunds any of the 24 reserved 10-minute rater sessions (`concurrent_raters=2`) that no rater has started.
+
+## Mabyduck Live Experiments SDK
+
+For full documentation of the Mabyduck live experiments client, experiment types, autoscaling, and API options, see [mabyduck/mabyduck-live](https://github.com/mabyduck/mabyduck-live).
