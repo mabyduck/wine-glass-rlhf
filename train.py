@@ -48,8 +48,9 @@ warmup = torch.optim.lr_scheduler.LambdaLR(opt, lambda step: min(1, (step + 1) /
 torch.manual_seed(rank)  # from here on, each GPU draws different images and noise
 
 
-def generate(names):
-    """Draws an image per name from the current model; saves each PNG and its latent."""
+def generate_pairs(round_idx):
+    """Draws 4 images per GPU, saves each PNG and latent, and returns shuffled image path pairs."""
+    names = [f'{round_idx}-{rank}-{k}' for k in range(4)]
     latents = {}
     images = pipe(prompt_embeds=text, negative_prompt_embeds=empty, guidance_scale=4,
                   num_images_per_prompt=len(names), height=1024, width=1024,
@@ -58,11 +59,19 @@ def generate(names):
     for name, image, latent in zip(names, images, latents['latents']):
         image.save(f'run/{name}.png')
         torch.save(latent.cpu(), f'run/{name}.pt')
+    groups = [None] * world
+    dist.all_gather_object(groups, names)
+    return [random.sample([f'run/{a}.png', f'run/{b}.png'], 2)
+            for group in groups for a, b in itertools.combinations(group, 2)]
 
 
-def dpo_loss(pairs):
+def dpo_loss(batch):
     """Diffusion-DPO: lower denoising error than the base model on the chosen image, higher
-    on the other one. Each pair is (a, b, q), where q is 1 if a won, 0 if b won, 0.5 for a tie."""
+    on the other one. Each item in `batch` is an answer dict from `experiment.poll()`."""
+    pairs = []
+    for answer in batch:
+        (a, score_a), (b, score_b) = [(r['condition'], r['score']) for r in answer['ratings']]
+        pairs.append((a, b, (score_a > score_b) + (score_a == score_b) / 2))
     n = len(pairs)
     x0 = torch.stack([torch.load(f'run/{name}.pt') for a, b, q in pairs for name in (a, b)]).cuda()
     noise = torch.randn_like(x0[::2]).repeat_interleave(2, 0)  # a and b share noise and level
@@ -90,7 +99,8 @@ def dpo_loss(pairs):
 
 
 if rank == 0:  # rank 0 talks to Mabyduck
-    experiment = mabyduck.Client().launch_live_experiment(
+    client = mabyduck.Client()
+    experiment = client.launch_live_experiment(
         'pairwise_image', name='Wine glass RLHF',
         title='Which wine glass is fuller?',
         question='Which wine glass is closer to being full to the brim?',
@@ -103,18 +113,13 @@ if rank == 0:  # rank 0 talks to Mabyduck
 
 step, n, stop = 0, 0, False
 while not stop:
-    names = [f'{n}-{rank}-{k}' for k in range(4)]
-    generate(names)
+    pairs = generate_pairs(n)
     n += 1
-    groups = [None] * world
-    dist.all_gather_object(groups, names)
     plan = [None]
     if rank == 0:
-        for a, b in (pair for group in groups for pair in itertools.combinations(group, 2)):
-            experiment.push(mabyduck.Slate(*random.sample([f'run/{a}.png', f'run/{b}.png'], 2)))
-        for answer in experiment.poll():
-            (a, score_a), (b, score_b) = [(r['condition'], r['score']) for r in answer['ratings']]
-            answers.append((a, b, (score_a > score_b) + (score_a == score_b) / 2))
+        for a, b in pairs:
+            experiment.push(mabyduck.Slate(a, b))
+        answers.extend(experiment.poll())
         # Step once per BATCH / REUSE new answers, on pairs drawn from the most recent ones.
         steps = min(STEPS, len(answers) * REUSE // BATCH if len(answers) >= BATCH else 0) - step
         stop = step + steps >= STEPS or time.time() > deadline
