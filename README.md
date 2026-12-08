@@ -1,4 +1,4 @@
-# Wine Glass RLHF
+# Fill a wine glass with RLHF
 
 Companion example for the Mabyduck blog post **Online RLHF with live experiments**.
 
@@ -81,6 +81,6 @@ Across 64 held-out seeds (scored 0–100% fill with Gemini 3.7 Flash), the base 
 4. **Diffusion-DPO update:** Rank 0 broadcasts the batch plan to all ranks. Each GPU computes `dpo_loss()` on its shard (`batch[rank::world]`): paired images share the same noise draw and timestep `sigma = 3 * u / (1 + 2 * u)`, and `model.disable_adapters()` evaluates the frozen base transformer as the DPO reference without keeping a second model in memory. Gradients are all-reduced across GPUs before each optimizer step.
 5. **Checkpointing & refund:** Rank 0 saves a LoRA checkpoint every 20 steps and `run/final` on exit. Training stops after `STEPS = 200` or `HOURS = 3`, then calls `experiment.abort()` so Mabyduck refunds any of the 24 reserved 10-minute rater sessions (`concurrent_raters=2`) that no rater has started.
 
-## Mabyduck Live Experiments SDK
+## Mabyduck live experiments SDK
 
 For full documentation of the Mabyduck live experiments client, experiment types, autoscaling, and API options, see [mabyduck/mabyduck-live](https://github.com/mabyduck/mabyduck-live).
