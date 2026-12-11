@@ -68,3 +68,7 @@ Because raters judge fullness alone, pushing training further eventually introdu
 ## Mabyduck live experiments SDK
 
 For full documentation of the Mabyduck live experiments client, experiment types, autoscaling, and API options, see [mabyduck/mabyduck-live](https://github.com/mabyduck/mabyduck-live).
+
+## License
+
+MIT. See [LICENSE](LICENSE).
